@@ -2,17 +2,64 @@
 
 import Link from "next/link";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { trackBookingEvent, trackBookingFormStarted, trackDataLayerEvent } from "../../lib/booking-tracking";
+import { trackBookingJourneyEvent, trackDataLayerEvent } from "../../lib/booking-tracking";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "https://chaufx-backend.onrender.com/api";
 const MAPBOX = process.env.NEXT_PUBLIC_MAPBOX_TOKEN ?? "";
 type Suggestion = { id: string; label: string; latitude: number; longitude: number };
 type Estimate = { fareEstimate: number; currency: string; billableHours: number };
-const minimumStart = (type: "NOW" | "LATER") => new Date(Date.now() + (type === "NOW" ? 5 : 60) * 60_000).toISOString().slice(0, 16);
+const provinceTimeZones: Record<string, string> = {
+  Ontario: "America/Toronto",
+  Manitoba: "America/Winnipeg",
+  Alberta: "America/Edmonton",
+  "British Columbia": "America/Vancouver",
+  Saskatchewan: "America/Regina"
+};
+// `datetime-local` represents the customer's wall-clock time. It must not use
+// `toISOString()` directly because that is UTC and shifts the displayed time
+// for customers outside UTC (five hours in Ontario during standard time).
+function datePartsInTimeZone(date: Date, timeZone: string) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(date);
+  const value = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find((part) => part.type === type)?.value);
+  return { year: value("year"), month: value("month"), day: value("day"), hour: value("hour"), minute: value("minute") };
+}
+function datetimeLocalValue(date: Date, zoneCode: string) {
+  const { year, month, day, hour, minute } = datePartsInTimeZone(date, provinceTimeZones[zoneCode] ?? "America/Toronto");
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}`;
+}
+const minimumStart = (type: "NOW" | "LATER", zoneCode = "Ontario") => datetimeLocalValue(new Date(Date.now() + (type === "NOW" ? 5 : 60) * 60_000), zoneCode);
 const money = (value: number, currency = "CAD") => new Intl.NumberFormat("en-CA", { style: "currency", currency }).format(value);
 // Keep Book Now safely ahead of server validation while still representing the
 // moment the customer proceeds to checkout, not when they opened the form.
 const bookNowStartAt = () => new Date(Date.now() + 2 * 60_000).toISOString();
+
+function scheduledStartAtForRequest(requestType: "NOW" | "LATER", localDateTime: string, zoneCode: string) {
+  if (requestType === "NOW") return bookNowStartAt();
+  const matched = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(localDateTime);
+  if (!matched) return localDateTime;
+  const [, year, month, day, hour, minute] = matched.map(Number);
+  const target = Date.UTC(year, month - 1, day, hour, minute);
+  const timeZone = provinceTimeZones[zoneCode] ?? "America/Toronto";
+  let instant = new Date(target);
+  // Convert the displayed province wall-clock time into a UTC instant. A
+  // second pass accounts for daylight-saving transitions.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const actual = datePartsInTimeZone(instant, timeZone);
+    const actualAsUtc = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute);
+    instant = new Date(instant.getTime() + target - actualAsUtc);
+  }
+  return instant.toISOString();
+}
+
 async function searchAddress(query: string) {
   if (!MAPBOX || query.trim().length < 3) return [] as Suggestion[];
   const params = new URLSearchParams({ access_token: MAPBOX, autocomplete: "true", limit: "5", country: "ca", types: "address,poi,place,postcode" });
@@ -30,7 +77,6 @@ export function GuestBookingForm() {
   const [estimate, setEstimate] = useState<Estimate | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  const lastFareEstimateKey = useRef<string | null>(null);
   const lastSubmitAttemptAt = useRef(0);
   const submitInFlight = useRef(false);
   const validRoute = Boolean(form.pickupLat && form.pickupLng && form.destinationLat && form.destinationLng);
@@ -75,22 +121,18 @@ export function GuestBookingForm() {
     if (!validRoute) { setEstimate(null); return; }
     const timer = window.setTimeout(async () => {
       try {
-        const response = await fetch(`${API}/guest-bookings/estimate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...form, scheduledStartAt: requestType === "NOW" ? bookNowStartAt() : form.scheduledStartAt, requestType }) });
+        const response = await fetch(`${API}/guest-bookings/estimate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...form, scheduledStartAt: scheduledStartAtForRequest(requestType, form.scheduledStartAt, form.zoneCode), requestType }) });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error?.message ?? "Unable to calculate fare.");
         setEstimate(data);
         setMessage("");
-        const fareKey = `${data.fareEstimate}:${data.currency}:${form.expectedDurationMinutes}:${form.zoneCode}`;
-        if (lastFareEstimateKey.current !== fareKey) {
-          lastFareEstimateKey.current = fareKey;
-          trackBookingEvent("FareEstimated", {
-            content_name: "booking_form",
-            duration_hours: form.expectedDurationMinutes / 60,
-            service_province: form.zoneCode,
-            value: data.fareEstimate,
-            currency: "CAD"
-          });
-        }
+        trackBookingJourneyEvent("FareEstimated", {
+          content_name: "booking_form",
+          duration_hours: form.expectedDurationMinutes / 60,
+          service_province: form.zoneCode,
+          value: data.fareEstimate,
+          currency: "CAD"
+        });
       } catch (error) { setEstimate(null); setMessage(error instanceof Error ? error.message : "Unable to calculate fare."); }
     }, 350);
     return () => window.clearTimeout(timer);
@@ -117,7 +159,7 @@ export function GuestBookingForm() {
     // while retaining a distinct event if the customer tries again.
     if (now - lastSubmitAttemptAt.current < 500) return;
     lastSubmitAttemptAt.current = now;
-    trackBookingEvent("BookingSubmitAttempted", bookingEventProperties());
+    trackBookingJourneyEvent("BookingSubmitAttempted", bookingEventProperties());
   }
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -127,11 +169,8 @@ export function GuestBookingForm() {
     submitInFlight.current = true;
     setBusy(true); setMessage("");
     try {
-      const response = await fetch(`${API}/guest-bookings`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...form, vehicleDetails: form.vehicleDetails || undefined, specialNotes: form.specialNotes || undefined, scheduledStartAt: requestType === "NOW" ? bookNowStartAt() : form.scheduledStartAt, requestType, utm }) });
+      const response = await fetch(`${API}/guest-bookings`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...form, vehicleDetails: form.vehicleDetails || undefined, specialNotes: form.specialNotes || undefined, scheduledStartAt: scheduledStartAtForRequest(requestType, form.scheduledStartAt, form.zoneCode), requestType, utm }) });
       const data = await response.json(); if (!response.ok) throw new Error(data.error?.message ?? "Unable to create your booking.");
-      // Lead is emitted only after the API has created the booking. Attribution
-      // remains on the booking record and is never sent in conversion data.
-      trackBookingEvent("Lead", bookingEventProperties(true));
       trackDataLayerEvent("guest_booking_submitted", bookingEventProperties(true));
       window.sessionStorage.setItem("chaufx_guest_booking_access", data.accessToken);
       const checkoutResponse = await fetch(`${API}/guest-bookings/${encodeURIComponent(data.accessToken)}/checkout-session`, { method: "POST" });
@@ -142,11 +181,11 @@ export function GuestBookingForm() {
       window.location.assign(checkout.checkoutUrl);
     } catch (error) { setMessage(error instanceof Error ? error.message : "Unable to create your booking."); } finally { submitInFlight.current = false; setBusy(false); }
   }
-  return <section className="bg-white"><div className="mx-auto max-w-4xl px-5 py-10 md:px-8 md:py-14"><form onSubmit={submit} onFocusCapture={() => trackBookingFormStarted(bookingEventProperties())} className="rounded-[28px] border border-slate-200 bg-white p-5 shadow-[0_24px_70px_-50px_rgba(15,23,42,0.3)] sm:p-8">
-    <div className="flex rounded-2xl bg-slate-100 p-1">{(["NOW", "LATER"] as const).map((value) => <button type="button" key={value} onClick={() => { setRequestType(value); update("scheduledStartAt", minimumStart(value)); }} className={`flex-1 rounded-xl px-4 py-3 text-sm font-semibold ${requestType === value ? "bg-[#2563EB] text-white shadow-sm" : "text-slate-600"}`}>{value === "NOW" ? "Book now" : "Schedule later"}</button>)}</div>
+  return <section className="bg-white"><div className="mx-auto max-w-4xl px-5 py-10 md:px-8 md:py-14"><form onSubmit={submit} onFocusCapture={() => trackBookingJourneyEvent("BookingFormStarted", bookingEventProperties())} className="rounded-[28px] border border-slate-200 bg-white p-5 shadow-[0_24px_70px_-50px_rgba(15,23,42,0.3)] sm:p-8">
+    <div className="flex rounded-2xl bg-slate-100 p-1">{(["NOW", "LATER"] as const).map((value) => <button type="button" key={value} onClick={() => { setRequestType(value); update("scheduledStartAt", minimumStart(value, form.zoneCode)); }} className={`flex-1 rounded-xl px-4 py-3 text-sm font-semibold ${requestType === value ? "bg-[#2563EB] text-white shadow-sm" : "text-slate-600"}`}>{value === "NOW" ? "Book now" : "Schedule later"}</button>)}</div>
     <div className="mt-7 grid gap-5 md:grid-cols-2"><Address label="Pickup address" value={form.pickupLocation} active={activeAddress === "pickup"} suggestions={suggestions} onFocus={() => setActiveAddress("pickup")} onChange={(value) => setForm((current) => ({ ...current, pickupLocation: value, pickupLat: 0, pickupLng: 0 }))} onChoose={(item) => choose("pickup", item)} /><Address label="Destination address" value={form.destinationLocation} active={activeAddress === "destination"} suggestions={suggestions} onFocus={() => setActiveAddress("destination")} onChange={(value) => setForm((current) => ({ ...current, destinationLocation: value, destinationLat: 0, destinationLng: 0 }))} onChoose={(item) => choose("destination", item)} /></div>
     <button type="button" onClick={currentLocation} className="mt-3 text-sm font-semibold text-[#2563EB]">Use my current location</button>
-    <div className="mt-5 grid gap-5 sm:grid-cols-2 md:grid-cols-3">{requestType === "LATER" ? <Field label="Start time"><input required type="datetime-local" min={minimumStart(requestType)} value={form.scheduledStartAt} onChange={(event) => update("scheduledStartAt", event.target.value)} /></Field> : <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3"><div className="text-sm font-medium text-slate-700">Start time</div><div className="mt-1 text-sm text-slate-500">Starts shortly after payment</div></div>}<Field label="Duration"><select value={form.expectedDurationMinutes} onChange={(event) => update("expectedDurationMinutes", Number(event.target.value))}>{[2,3,4,5,6,8,10,12].map((hours) => <option key={hours} value={hours * 60}>{hours} hours</option>)}</select></Field><Field label="Service province"><select value={form.zoneCode} onChange={(event) => update("zoneCode", event.target.value)}>{["Ontario", "Manitoba", "Alberta", "British Columbia", "Saskatchewan"].map((province) => <option key={province}>{province}</option>)}</select></Field></div>
+    <div className="mt-5 grid gap-5 sm:grid-cols-2 md:grid-cols-3">{requestType === "LATER" ? <Field label="Start time"><input required type="datetime-local" min={minimumStart(requestType, form.zoneCode)} value={form.scheduledStartAt} onChange={(event) => update("scheduledStartAt", event.target.value)} /></Field> : <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3"><div className="text-sm font-medium text-slate-700">Start time</div><div className="mt-1 text-sm text-slate-500">Starts shortly after payment</div></div>}<Field label="Duration"><select value={form.expectedDurationMinutes} onChange={(event) => update("expectedDurationMinutes", Number(event.target.value))}>{[2,3,4,5,6,8,10,12].map((hours) => <option key={hours} value={hours * 60}>{hours} hours</option>)}</select></Field><Field label="Service province"><select value={form.zoneCode} onChange={(event) => update("zoneCode", event.target.value)}>{["Ontario", "Manitoba", "Alberta", "British Columbia", "Saskatchewan"].map((province) => <option key={province}>{province}</option>)}</select></Field></div>
     <div className="mt-5 grid gap-5 md:grid-cols-2"><Field label="Your name"><input required value={form.fullName} onChange={(event) => update("fullName", event.target.value)} /></Field><Field label="Mobile number"><input required type="tel" value={form.phone} onChange={(event) => update("phone", event.target.value)} /></Field><Field label="Email"><input required type="email" value={form.email} onChange={(event) => update("email", event.target.value)} /></Field><Field label="Vehicle details (optional)"><input value={form.vehicleDetails} placeholder="Make, model, plate" onChange={(event) => update("vehicleDetails", event.target.value)} /></Field></div>
     <Field label="Special instructions (optional)" extra="mt-5"><textarea rows={3} value={form.specialNotes} onChange={(event) => update("specialNotes", event.target.value)} /></Field>
     <div className="mt-6 rounded-2xl bg-slate-50 p-5"><div className="flex items-end justify-between gap-4"><div><p className="text-sm font-medium text-slate-600">Estimated fare</p><p className="mt-1 text-2xl font-bold text-slate-950">{estimate ? money(estimate.fareEstimate, estimate.currency) : "Add trip details"}</p></div>{estimate ? <p className="text-right text-sm text-slate-500">{estimate.billableHours} billable hours<br />Taxes may apply</p> : null}</div><p className="mt-4 text-sm leading-6 text-slate-600">{requestType === "NOW" ? "Your card will be authorized now. You will only be charged after a driver accepts." : "Your card will be charged securely when you confirm this scheduled booking."}</p></div>
