@@ -69,8 +69,14 @@ function bookingJourneyId() {
 }
 
 /**
- * Sends one direct Meta Pixel event. Meta conversion events do not share GTM
- * data-layer names, preventing a GTM Meta tag from duplicating delivery.
+ * Sends one direct Meta Pixel event. This is the single browser source for
+ * Meta conversion events: no GTM Meta tag may fire these events as well.
+ * GTM tag 69 ("Meta - variable event") fires on every data-layer event and
+ * would duplicate each event with a GTM-generated event ID that Meta cannot
+ * dedupe against the ID used here, so that tag must stay paused (see PR).
+ * The Meta Pixel base tag is loaded directly in app/layout.tsx so window.fbq
+ * exists even when GTM is slow or blocked; without it these calls silently
+ * no-op and the booking produces no events at all.
  */
 export function trackMetaBookingEvent(
   eventName: MetaBookingEvent,
@@ -102,17 +108,28 @@ export function trackBookingJourneyEvent(
     FareEstimated: "guest_booking_fare_estimated",
     BookingSubmitAttempted: "guest_booking_submit_attempted"
   }[eventName];
-  trackDataLayerEvent(gaEventName, properties);
+  // GA4 signal only. The same event ID is attached so any server-side
+  // forwarding can reuse it for Meta dedup instead of minting its own.
+  trackDataLayerEvent(gaEventName, { ...properties, meta_event_id: eventId });
 }
 
-/** Emits Lead only after the API has confirmed authorization or payment. */
-export function trackConfirmedBookingLead(properties: BookingTrackingProperties, eventId: string) {
+/**
+ * Emits Lead once, when the API has confirmed the booking request
+ * (server-confirmed submit). This restores the Nov 22 spec: Lead means the
+ * server accepted the booking, not that payment cleared. Gating Lead on
+ * payment made unpaid bookings invisible to the ads (Lead 0x) while the
+ * duplicate paths still inflated paid ones (Lead 4x).
+ * The event ID is the stable per-booking ID minted by the API
+ * (`chx-lead-<bookingId>`); a future server-side CAPI send must reuse this
+ * exact ID so Meta dedupes instead of double-counting. Payment confirmation
+ * is tracked separately via the data layer only and must never fire Lead.
+ */
+export function trackSubmittedBookingLead(properties: BookingTrackingProperties, eventId: string) {
   if (typeof window === "undefined") return;
   const sentKey = `chx_meta_sent:${eventId}`;
   if (readLocal(sentKey)) return;
   writeLocal(sentKey);
   trackMetaBookingEvent("Lead", properties, eventId);
-  trackDataLayerEvent("guest_booking_payment_confirmed", properties);
 }
 
 /** For existing GTM/GA4 events that are not Meta conversion events. */
