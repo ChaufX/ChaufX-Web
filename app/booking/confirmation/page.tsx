@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { trackConfirmedBookingLead, trackDataLayerEvent } from "../../../lib/booking-tracking";
+import { trackDataLayerEvent } from "../../../lib/booking-tracking";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "https://chaufx-backend.onrender.com/api";
 type Booking = { reference: string; booking: { id: string; pickupLocation: string; destinationLocation: string; zoneCode?: string; scheduledStartAt: string; expectedDurationMinutes: number; vehicleDetails?: string | null; fareEstimate: number; currency: string; status: string; paymentStatus: string; metaLeadEventId?: string | null; assignedDriverName?: string | null }; claimed: boolean };
@@ -35,9 +35,11 @@ export default function GuestBookingConfirmationPage() {
   }, []);
   useEffect(() => {
     if (booking && (booking.booking.paymentStatus === "AUTHORIZED" || booking.booking.paymentStatus === "CAPTURED")) {
-      const properties = { content_name: "booking_form" as const, duration_hours: booking.booking.expectedDurationMinutes / 60, service_province: booking.booking.zoneCode, value: booking.booking.fareEstimate, currency: booking.booking.currency as "CAD" };
-      if (booking.booking.metaLeadEventId) trackConfirmedBookingLead(properties, booking.booking.metaLeadEventId);
-      else trackDataLayerEvent("guest_booking_payment_confirmed", properties);
+      // Payment confirmation is a data-layer signal only. Lead already fired
+      // once on the server-confirmed submit in the booking form; firing it
+      // here as well would gate the conversion on payment and double-count
+      // paid bookings.
+      trackDataLayerEvent("guest_booking_payment_confirmed", { content_name: "booking_form" as const, duration_hours: booking.booking.expectedDurationMinutes / 60, service_province: booking.booking.zoneCode, value: booking.booking.fareEstimate, currency: booking.booking.currency as "CAD" });
     }
   }, [booking]);
   async function load(access: string, quiet = false) { try { const response = await fetch(`${API}/guest-bookings/${encodeURIComponent(access)}`); const data = await response.json(); if (!response.ok) throw new Error(data.error?.message ?? "Unable to load booking."); setBooking(data); if (!quiet) setMessage(""); return true; } catch (error) { if (!quiet) setMessage(error instanceof Error ? error.message : "Unable to load booking."); return false; } }

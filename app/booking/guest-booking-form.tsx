@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { trackBookingJourneyEvent, trackDataLayerEvent } from "../../lib/booking-tracking";
+import { trackBookingJourneyEvent, trackDataLayerEvent, trackSubmittedBookingLead } from "../../lib/booking-tracking";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "https://chaufx-backend.onrender.com/api";
 const MAPBOX = process.env.NEXT_PUBLIC_MAPBOX_TOKEN ?? "";
@@ -171,7 +171,12 @@ export function GuestBookingForm() {
     try {
       const response = await fetch(`${API}/guest-bookings`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...form, vehicleDetails: form.vehicleDetails || undefined, specialNotes: form.specialNotes || undefined, scheduledStartAt: scheduledStartAtForRequest(requestType, form.scheduledStartAt, form.zoneCode), requestType, utm }) });
       const data = await response.json(); if (!response.ok) throw new Error(data.error?.message ?? "Unable to create your booking.");
-      trackDataLayerEvent("guest_booking_submitted", bookingEventProperties(true));
+      // Lead fires here, on the server-confirmed submit — not on click and
+      // not after payment. The API mints the stable per-booking event ID;
+      // fall back to the same derivation if an older API omits it.
+      const leadEventId = data.metaLeadEventId ?? `chx-lead-${data.booking?.id ?? ""}`;
+      if (data.booking?.id) trackSubmittedBookingLead(bookingEventProperties(true), leadEventId);
+      trackDataLayerEvent("guest_booking_submitted", { ...bookingEventProperties(true), meta_event_id: leadEventId });
       window.sessionStorage.setItem("chaufx_guest_booking_access", data.accessToken);
       const checkoutResponse = await fetch(`${API}/guest-bookings/${encodeURIComponent(data.accessToken)}/checkout-session`, { method: "POST" });
       const checkout = await checkoutResponse.json();
